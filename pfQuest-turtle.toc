@@ -16,6 +16,7 @@ init\zhCN-turtle.xml
 init\ruRU-turtle.xml
 
 overwrites.lua
+overwrites-quests.lua
 overwrites-coords.lua
 
 patchtable.lua

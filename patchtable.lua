@@ -22,16 +22,27 @@ for id, name in pairs({GetMapZones(2)}) do
   end
 end
 
+-- Count TurtleWoW quests before freeing diff tables
+local turtleQuestCount = 0
+if pfDB["quests"] and pfDB["quests"]["data-turtle"] then
+  for _ in pairs(pfDB["quests"]["data-turtle"]) do
+    turtleQuestCount = turtleQuestCount + 1
+  end
+end
+
 local loc_core, loc_update
 for _, db in pairs(dbs) do
   if pfDB[db]["data-turtle"] then
     patchtable(pfDB[db]["data"], pfDB[db]["data-turtle"])
+    -- Free merged diff table (keep empty sentinel on quests for third-party detection)
+    pfDB[db]["data-turtle"] = (db == "quests") and {} or nil
   end
 
-  for loc, _ in pairs(pfDB.locales) do
-    if pfDB[db][loc] and pfDB[db][loc.."-turtle"] then
-      loc_update = pfDB[db][loc.."-turtle"] or pfDB[db]["enUS-turtle"]
-      patchtable(pfDB[db][loc], loc_update)
+  for locale, _ in pairs(pfDB.locales) do
+    local tkey = locale .. "-turtle"
+    if pfDB[db][locale] and pfDB[db][tkey] then
+      loc_update = pfDB[db][tkey] or pfDB[db]["enUS-turtle"]
+      patchtable(pfDB[db][locale], loc_update)
     end
   end
 end
@@ -40,8 +51,29 @@ loc_core = pfDB["professions"][loc] or pfDB["professions"]["enUS"]
 loc_update = pfDB["professions"][loc.."-turtle"] or pfDB["professions"]["enUS-turtle"]
 if loc_update then patchtable(loc_core, loc_update) end
 
-if pfDB["minimap-turtle"] then patchtable(pfDB["minimap"], pfDB["minimap-turtle"]) end
-if pfDB["meta-turtle"] then patchtable(pfDB["meta"], pfDB["meta-turtle"]) end
+-- Free merged locale diff tables to save memory
+local turtle_locales = { "enUS", "deDE", "esES", "ptBR", "zhCN", "ruRU" }
+for _, db in pairs(dbs) do
+  if pfDB[db] then
+    for _, lcode in pairs(turtle_locales) do
+      pfDB[db][lcode .. "-turtle"] = nil
+    end
+  end
+end
+
+-- ClassicAPI: let pfQuest read live WorldMapArea.dbc sizes via C_Map.GetMapWorldSize
+-- instead of overwriting pfDB["minimap"] with static minimap-turtle entries (which also
+-- avoids swapped height/width values on 1.18.x maps). Fallback to minimap-turtle if absent.
+if pfDB["minimap-turtle"] then
+  if not (C_Map and C_Map.GetMapWorldSize) then
+    patchtable(pfDB["minimap"], pfDB["minimap-turtle"])
+  end
+  pfDB["minimap-turtle"] = nil
+end
+if pfDB["meta-turtle"] then
+  patchtable(pfDB["meta"], pfDB["meta-turtle"])
+  pfDB["meta-turtle"] = nil
+end
 
 -- Detect german client patch and switch some databases
 if TURTLE_DE_PATCH then
@@ -73,6 +105,40 @@ end
 
 -- Reload all pfQuest internal database shortcuts
 pfDatabase:Reload()
+
+-- Clean phantom dungeon zone IDs from live C_Map.GetAreas() tables (pfDB["zones"]["loc"]/["revloc"])
+-- so GetMapIDByName always resolves to the functional dungeon ID with real NPC/object coords.
+do
+  local phantom_to_real = {
+    [5600] = 5601, -- Dragonmaw Retreat
+    [5098] = 5103, -- Hateforge Quarry
+    [5550] = 5639, -- Ruins of Grim Batol
+    [5132] = 209,  -- Shadowfang Keep
+    [5150] = 209,
+    [5161] = 209,
+    [5169] = 209,
+    [5173] = 209,
+    [5177] = 209,
+    [5138] = 1581, -- The Deadmines
+    [5139] = 1583, -- Blackrock Spire
+    [5155] = 1583,
+    [5164] = 1583,
+    [5170] = 1583,
+    [5178] = 1583,
+    [5140] = 1584, -- Blackrock Depths
+  }
+  local zloc = pfDB["zones"] and pfDB["zones"]["loc"]
+  local zrev = pfDB["zones"] and pfDB["zones"]["revloc"]
+  if zloc then
+    for pid, realId in pairs(phantom_to_real) do
+      local pname = zloc[pid]
+      zloc[pid] = nil
+      if zrev and pname and zrev[pname] == pid then
+        zrev[pname] = realId
+      end
+    end
+  end
+end
 
 local function strsplit(delimiter, subject)
   if not subject then return nil end
@@ -111,12 +177,35 @@ end
 
 -- Temporary workaround for a faction group translation error
 
--- Add function to query for quest completion
+-- Add function to query for quest completion.
+-- Prefers ClassicAPI's native Turtle WoW completed-quest API (QueryQuestsCompleted /
+-- QUEST_QUERY_COMPLETE / GetQuestsCompleted - works without a guild and returns
+-- immediately when the server responds), while preserving pfQuest-turtle's pre/close
+-- chain completion logic. Falls back to the legacy .queststatus guild chat query
+-- when ClassicAPI's QueryQuestsCompleted is unavailable.
 local query = CreateFrame("Frame")
 query:Hide()
 
+local function apply_completed_history(history)
+  local count = 0
+  for qid in pairs(history) do count = count + 1 end
+  DEFAULT_CHAT_FRAME:AddMessage("|cff33ffccpf|cffffffffQuest|r: A total of " .. count .. " quests have been marked as completed.")
+  pfQuest_history = history
+  pfQuest:ResetAll()
+end
+
 query:SetScript("OnEvent", function()
-  if arg1 == "TWQUEST" then
+  if event == "QUEST_QUERY_COMPLETE" then
+    this:UnregisterEvent("QUEST_QUERY_COMPLETE")
+    local completed = GetQuestsCompleted and GetQuestsCompleted()
+    if type(completed) == "table" then
+      local history = {}
+      for qid in pairs(completed) do
+        complete(history, tonumber(qid))
+      end
+      apply_completed_history(history)
+    end
+  elseif event == "CHAT_MSG_ADDON" and arg1 == "TWQUEST" then
     for _, qid in pairs({strsplit(" ", arg2)}) do
       complete(this.history, tonumber(qid))
     end
@@ -132,16 +221,10 @@ end)
 
 query:SetScript("OnHide", function()
   this:UnregisterEvent("CHAT_MSG_ADDON")
-
-  local count = 0
-  for qid in pairs(this.history) do count = count + 1 end
-
-  DEFAULT_CHAT_FRAME:AddMessage("|cff33ffccpf|cffffffffQuest|r: A total of " .. count .. " quests have been marked as completed.")
-
-  pfQuest_history = this.history
-  this.history = nil
-
-  pfQuest:ResetAll()
+  if this.history then
+    apply_completed_history(this.history)
+    this.history = nil
+  end
 end)
 
 query:SetScript("OnUpdate", function()
@@ -150,36 +233,57 @@ end)
 
 function pfDatabase:QueryServer()
   DEFAULT_CHAT_FRAME:AddMessage("|cff33ffccpf|cffffffffQuest|r: Receiving quest data from server...")
-  query:Show()
+  if type(QueryQuestsCompleted) == "function" and type(GetQuestsCompleted) == "function" then
+    query:RegisterEvent("QUEST_QUERY_COMPLETE")
+    QueryQuestsCompleted()
+  else
+    query:Show()
+  end
 end
 
 -- Automatically clear quest cache if new turtle quests have been found
 local updatecheck = CreateFrame("Frame")
 updatecheck:RegisterEvent("PLAYER_ENTERING_WORLD")
 updatecheck:SetScript("OnEvent", function()
-  if pfDB["quests"]["data-turtle"] then
-    -- count all known turtle-wow quests
-    local count = 0
-    for k, v in pairs(pfDB["quests"]["data-turtle"]) do
-      count = count + 1
-    end
-
-    pfQuest:Debug("TurtleWoW loaded with |cff33ffcc" .. count .. "|r quests.")
+  if turtleQuestCount > 0 then
+    pfQuest:Debug("TurtleWoW loaded with |cff33ffcc" .. turtleQuestCount .. "|r quests.")
 
     -- check if the last count differs to the current amount of quests
-    if not pfQuest_turtlecount or pfQuest_turtlecount ~= count then
+    if not pfQuest_turtlecount or pfQuest_turtlecount ~= turtleQuestCount then
       -- remove quest cache to force reinitialisation of all quests.
       pfQuest:Debug("New quests found. Reloading |cff33ffccCache|r")
       pfQuest_questcache = {}
     end
 
     -- write current count to the saved variable
-    pfQuest_turtlecount = count
+    pfQuest_turtlecount = turtleQuestCount
   end
+  this:UnregisterEvent("PLAYER_ENTERING_WORLD")
 end)
 
+-- Cached reverse-pre map (preId -> { nextQuestId, ... }) for O(1) chain lookups on hover.
+local reversePreMap = nil
+local function GetReversePreMap(qdata)
+  if reversePreMap then return reversePreMap end
+  reversePreMap = {}
+  for qid, qd in pairs(qdata) do
+    local pre = type(qd) == "table" and qd["pre"]
+    if pre then
+      for _, preId in pairs(pre) do
+        local list = reversePreMap[preId]
+        if not list then
+          list = {}
+          reversePreMap[preId] = list
+        end
+        table.insert(list, qid)
+      end
+    end
+  end
+  return reversePreMap
+end
+
 -- Returns the chain position and total length for a quest, or nil if not in a chain.
--- Walks backward via ["pre"] to the root, then forward via reverse-pre to count length.
+-- Walks backward via ["pre"] to the root, then forward via cached reversePreMap.
 -- Guards against loops with a visited set. Only fires for same-name chains.
 local function GetQuestChainInfo(id)
   local qdata = pfDB["quests"]["data"]
@@ -207,9 +311,8 @@ local function GetQuestChainInfo(id)
   end
   local root = current
 
-  -- Walk forward from root: find all quests whose pre chain leads back here
-  -- Build a successor map for same-name quests only (scan once per hover is fine
-  -- for chains that are at most ~10 long in practice)
+  -- Walk forward from root using cached O(1) reversePreMap
+  local revMap = GetReversePreMap(qdata)
   local chain  = { root }
   local seen   = { [root] = true }
   local tip    = root
@@ -217,19 +320,17 @@ local function GetQuestChainInfo(id)
   while safety < 20 do
     safety = safety + 1
     local found = nil
-    for qid, qd in pairs(qdata) do
-      if not seen[qid] and qd["pre"] then
-        for _, preId in pairs(qd["pre"]) do
-          if preId == tip then
-            local qname = qloc[qid] and qloc[qid]["T"]
-            if qname == name then
-              found = qid
-              break
-            end
+    local nextList = revMap[tip]
+    if nextList then
+      for _, qid in ipairs(nextList) do
+        if not seen[qid] then
+          local qname = qloc[qid] and qloc[qid]["T"]
+          if qname == name then
+            found = qid
+            break
           end
         end
       end
-      if found then break end
     end
     if not found then break end
     seen[found] = true
@@ -247,10 +348,8 @@ local function GetQuestChainInfo(id)
 end
 
 -- Extend ShowExtendedTooltip to append chain position and "Introduced in: X".
--- Uses manual wrap since hooksecurefunc on table methods is not available in 1.12.
-local _ShowExtendedTooltip = pfDatabase.ShowExtendedTooltip
-function pfDatabase:ShowExtendedTooltip(id, tooltip, parent, anchor, offx, offy)
-  _ShowExtendedTooltip(self, id, tooltip, parent, anchor, offx, offy)
+-- Uses ClassicAPI's hooksecurefunc when available, with manual wrap fallback.
+local function OnShowExtendedTooltip(self, id, tooltip)
   local tt = tooltip or GameTooltip
 
   local part, total = GetQuestChainInfo(id)
@@ -265,6 +364,16 @@ function pfDatabase:ShowExtendedTooltip(id, tooltip, parent, anchor, offx, offy)
   end
 
   if part or patch then tt:Show() end
+end
+
+if type(hooksecurefunc) == "function" then
+  hooksecurefunc(pfDatabase, "ShowExtendedTooltip", OnShowExtendedTooltip)
+else
+  local _ShowExtendedTooltip = pfDatabase.ShowExtendedTooltip
+  function pfDatabase:ShowExtendedTooltip(id, tooltip, parent, anchor, offx, offy)
+    _ShowExtendedTooltip(self, id, tooltip, parent, anchor, offx, offy)
+    OnShowExtendedTooltip(self, id, tooltip)
+  end
 end
 
 -- Wraps GameTooltip:SetText to append " +" to the NPC name for elite/rare-elite.
@@ -283,19 +392,21 @@ function GameTooltip:SetText(text, r, g, b, a, wordWrap)
 end
 
 -- Extend the NPC tooltip in the browser to append rank, coords (single-zone only)
--- and "Introduced in: X". Units are rendered inline in a local function in
--- browser.lua so we wrap GameTooltip:Show and check GetMouseFocus().
-local _GameTooltipShow = GameTooltip.Show
-function GameTooltip:Show()
+-- and "Introduced in: X". Guarded against re-entrancy when hooksecurefunc calls Show.
+local tooltipHookBusy = false
+local function EnhanceUnitTooltip(self)
+  if tooltipHookBusy then return end
   local focus = GetMouseFocus()
   if focus and focus.pfResultButton and focus.btype == "units" and focus.id then
     local id       = focus.id
     local unitData = pfDB["units"]["data"][id]
     local rnk      = unitData and unitData["rnk"]
+    local added    = false
 
     -- "Rare" label: rnk "2" = rare elite, "4" = rare
     if rnk == "2" or rnk == "4" then
       self:AddLine("|cffc0c0c0Rare|r")
+      added = true
     end
 
     -- Coords: only show when all spawn points are in exactly one zone
@@ -321,6 +432,7 @@ function GameTooltip:Show()
         local avgX = math.floor((sumX / count) * 10 + 0.5) / 10
         local avgY = math.floor((sumY / count) * 10 + 0.5) / 10
         self:AddLine("|cffaaaaaa" .. avgX .. ", " .. avgY .. "|r")
+        added = true
       end
     end
 
@@ -329,7 +441,26 @@ function GameTooltip:Show()
     if patch then
       self:AddLine(" ")
       self:AddLine("|cffaaaaaa" .. "Introduced in: " .. patch .. "|r")
+      added = true
     end
+
+    return added
   end
-  _GameTooltipShow(self)
+  return false
+end
+
+if type(hooksecurefunc) == "function" then
+  hooksecurefunc(GameTooltip, "Show", function(self)
+    if EnhanceUnitTooltip(self) then
+      tooltipHookBusy = true
+      self:Show()
+      tooltipHookBusy = false
+    end
+  end)
+else
+  local _GameTooltipShow = GameTooltip.Show
+  function GameTooltip:Show()
+    EnhanceUnitTooltip(self)
+    _GameTooltipShow(self)
+  end
 end
